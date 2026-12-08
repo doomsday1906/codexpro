@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { t as tarList } from "tar";
 import { fileURLToPath } from "node:url";
 import { assertExactCleanSource, buildIdentityMatches, restorePriorPackage } from "./deploy-transaction.mjs";
 
@@ -108,7 +109,102 @@ function treeDigest(root) {
     }
   };
   visit(root);
+  entries.sort((a, b) => a.localeCompare(b));
   return createHash("sha256").update(entries.join("\n")).digest("hex");
+}
+
+export async function installedPackageMatchesArchive(packageRoot, archive) {
+  return treeDigest(packageRoot) === await packageArchiveDigest(archive);
+}
+
+export async function packageArchiveDetails(archive) {
+  const entries = [];
+  const seen = new Set();
+  let buildIdentityText = null;
+  const bundledManifests = [];
+  await tarList({ file: archive, onentry(entry) {
+    const archivePath = entry.path;
+    if (!archivePath.startsWith("package/")) fail(`Unexpected npm archive path: ${archivePath}`);
+    const rel = archivePath.slice("package/".length).replace(/\/$/u, "");
+    if (!rel || entry.type === "Directory") return;
+    if (seen.has(rel)) fail(`Duplicate package archive path: ${rel}`);
+    seen.add(rel);
+    if (entry.type === "SymbolicLink") {
+      entries.push(`${rel}\0link\0${entry.linkpath}`);
+      entry.resume();
+      return;
+    }
+    if (entry.type !== "File") fail(`Unsupported npm archive entry type ${entry.type}: ${rel}`);
+    const hash = createHash("sha256");
+    let contentChunks = null;
+    let contentSize = 0;
+    if (rel === "dist/build-identity.json" || /(?:^|\/)node_modules\/(?:@[^/]+\/)?[^/]+\/package\.json$/u.test(rel)) contentChunks = [];
+    entry.on("data", (chunk) => {
+      hash.update(chunk);
+      if (contentChunks) {
+        contentSize += chunk.length;
+        if (contentSize > 262144) fail(`Package metadata is too large: ${rel}`);
+        contentChunks.push(chunk);
+      }
+    });
+    entry.on("end", () => {
+      entries.push(`${rel}\0file\0${hash.digest("hex")}`);
+      if (contentChunks) {
+        const content = Buffer.concat(contentChunks).toString("utf8");
+        if (rel === "dist/build-identity.json") buildIdentityText = content;
+        else bundledManifests.push({ rel, content });
+      }
+    });
+  } });
+  const generatedBins = {};
+  if (process.platform !== "win32") {
+    for (const { rel, content } of bundledManifests) {
+      let manifest;
+      try { manifest = JSON.parse(content); }
+      catch { fail(`Invalid bundled dependency manifest: ${rel}`); }
+      let bins = manifest.bin;
+      if (typeof bins === "string") bins = { [path.posix.basename(manifest.name ?? "")]: bins };
+      if (!bins || typeof bins !== "object" || Array.isArray(bins)) continue;
+      const packageDir = path.posix.dirname(rel);
+      const nestedModules = rel.lastIndexOf("/node_modules/");
+      const modulesDir = nestedModules === -1 ? "node_modules" : `${rel.slice(0, nestedModules)}/node_modules`;
+      for (const [name, targetValue] of Object.entries(bins)) {
+        if (!name || name.includes("/") || name.includes("\\\\") || typeof targetValue !== "string") fail(`Invalid bundled bin declaration in ${rel}.`);
+        const target = path.posix.normalize(path.posix.join(packageDir, targetValue));
+        if (target.startsWith("../") || !seen.has(target)) fail(`Bundled bin target is absent or escapes the package: ${rel} -> ${targetValue}`);
+        const binDir = `${modulesDir}/.bin`;
+        const archivePath = `${binDir}/${name}`;
+        if (seen.has(archivePath)) fail(`npm archive already contains generated bin path: ${archivePath}`);
+        generatedBins[binDir] ??= {};
+        const linkTarget = path.posix.relative(binDir, target);
+        if (generatedBins[binDir][name]) {
+          if (generatedBins[binDir][name] !== linkTarget) fail(`Conflicting bundled bin declarations for ${archivePath}.`);
+          continue;
+        }
+        generatedBins[binDir][name] = linkTarget;
+        entries.push(`${archivePath}\0link\0${linkTarget}`);
+      }
+    }
+  }
+  entries.sort((a, b) => a.localeCompare(b));
+  let buildIdentity = null;
+  if (buildIdentityText !== null) {
+    try { buildIdentity = JSON.parse(buildIdentityText); }
+    catch { fail("Candidate archive has an invalid embedded build identity."); }
+  }
+  return {
+    contentDigest: createHash("sha256").update(entries.join("\n")).digest("hex"),
+    buildIdentity,
+    generatedBins
+  };
+}
+
+export async function packageArchiveDigest(archive) {
+  return (await packageArchiveDetails(archive)).contentDigest;
+}
+
+function report(phase, details = "") {
+  console.log(`[local deploy] ${phase}${details ? ` — ${details}` : ""}`);
 }
 
 function checkedNpm(args, options = {}) {
@@ -139,6 +235,7 @@ function install(archive, prefix) {
 }
 
 export async function deployExactCommit(commit) {
+  report("checking exact source");
   const head = git(["rev-parse", "--verify", "HEAD"]);
   const dirty = git(["status", "--porcelain", "--untracked-files=normal"]);
   assertExactCleanSource({ requestedCommit: commit, headCommit: head, dirtyStatus: dirty });
@@ -151,6 +248,7 @@ export async function deployExactCommit(commit) {
   if (npmRootFromPrefix !== globalModulesRoot) fail(`npm global prefix discovery was inconsistent (${globalModulesRoot} vs ${npmRootFromPrefix}).`);
 
   const packageJson = JSON.parse(fs.readFileSync(path.join(SOURCE_ROOT, "package.json"), "utf8"));
+  report("building candidate");
   const build = run(process.execPath, [path.join(SOURCE_ROOT, "scripts/build.mjs")], { cwd: SOURCE_ROOT });
   if (build.status !== 0) fail(`Build failed (${build.status ?? build.signal}).`);
   const builtIdentity = readBuildIdentity(SOURCE_ROOT);
@@ -162,18 +260,33 @@ export async function deployExactCommit(commit) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "codexpro-local-deploy-"));
   const oldArchiveDir = path.join(workspace, "previous");
   const candidateArchiveDir = path.join(workspace, "candidate");
-  const stagingPrefix = path.join(workspace, "staging");
   fs.mkdirSync(oldArchiveDir);
   fs.mkdirSync(candidateArchiveDir);
   try {
     const candidate = pack(SOURCE_ROOT, candidateArchiveDir);
-    const candidateStageInstall = npm(["install", "--prefix", stagingPrefix, "--ignore-scripts", candidate.archive], { cwd: SOURCE_ROOT });
-    if (candidateStageInstall.status !== 0) fail(`Candidate staging install failed: ${(candidateStageInstall.stderr || candidateStageInstall.stdout).trim()}`);
-    const stagedPackageRoot = path.join(stagingPrefix, "node_modules", PACKAGE_NAME);
-    const stagedIdentity = readBuildIdentity(stagedPackageRoot);
-    if (JSON.stringify(stagedIdentity) !== JSON.stringify(builtIdentity)) fail("npm package staging changed the embedded build identity.");
+    const candidateDetails = await packageArchiveDetails(candidate.archive);
+    if (!buildIdentityMatches(candidateDetails.buildIdentity, { commit, version: packageJson.version })) {
+      fail(`Packaged build identity did not bind to the requested clean source commit: ${JSON.stringify(candidateDetails.buildIdentity)}.`);
+    }
+    report("candidate packed", `${candidate.metadata.size} packed bytes; ${candidate.metadata.unpackedSize ?? "unknown"} unpacked bytes`);
+    const windowsCompatibility = process.platform === "win32";
+    let candidateDigest = candidateDetails.contentDigest;
+    if (windowsCompatibility) {
+      const stagingPrefix = path.join(workspace, "staging");
+      const candidateStageInstall = npm(["install", "--prefix", stagingPrefix, "--ignore-scripts", candidate.archive], { cwd: SOURCE_ROOT });
+      if (candidateStageInstall.status !== 0) fail(`Candidate staging install failed: ${(candidateStageInstall.stderr || candidateStageInstall.stdout).trim()}`);
+      const stagedPackageRoot = path.join(stagingPrefix, "node_modules", PACKAGE_NAME);
+      const stagedIdentity = readBuildIdentity(stagedPackageRoot);
+      if (JSON.stringify(stagedIdentity) !== JSON.stringify(builtIdentity)) fail("npm package staging changed the embedded build identity.");
+      candidateDigest = treeDigest(stagedPackageRoot);
+      report("Windows staging verified", `${candidate.metadata.unpackedSize ?? "unknown"} unpacked bytes`);
+    }
 
+    report("saving previous package");
     const before = pack(target.packageRoot, oldArchiveDir);
+    report("previous package saved", `${before.metadata.size} packed bytes; ${before.metadata.unpackedSize ?? "unknown"} unpacked bytes`);
+    const previousInstalledDigest = treeDigest(target.packageRoot);
+    report("starting installed package mutation");
     const update = install(candidate.archive, prefix);
     let updateFailure = interruptedBy
       ? `Deployment was interrupted by ${interruptedBy}.`
@@ -186,10 +299,9 @@ export async function deployExactCommit(commit) {
       finalTarget = discoverOrdinaryTarget({ globalModulesRoot });
       if (finalTarget.packageRoot !== installedRoot) fail("The ordinary codexpro PATH target changed during deployment.");
       const installedIdentity = readBuildIdentity(finalTarget.packageRoot);
-      const stagedDigest = treeDigest(stagedPackageRoot);
-      const installedDigest = treeDigest(finalTarget.packageRoot);
-      if (update.status !== 0 || JSON.stringify(installedIdentity) !== JSON.stringify(builtIdentity) || stagedDigest !== installedDigest) {
-        updateFailure ??= "Installed package did not match the exact staged candidate.";
+      const packageMatches = treeDigest(finalTarget.packageRoot) === candidateDigest;
+      if (update.status !== 0 || JSON.stringify(installedIdentity) !== JSON.stringify(builtIdentity) || !packageMatches) {
+        updateFailure ??= "Installed package did not match the exact candidate archive.";
       }
       finalIdentity = installedIdentity;
     } catch (error) {
@@ -197,21 +309,23 @@ export async function deployExactCommit(commit) {
     }
 
     if (updateFailure) {
-      const previousStage = path.join(workspace, "previous-stage");
-      fs.mkdirSync(previousStage);
+      report("restoring previous package", updateFailure);
       await restorePriorPackage({
         reason: updateFailure,
         packageRoot: target.packageRoot,
         installPrevious: () => install(before.archive, prefix).status === 0,
-        verifyPrevious: () => {
+        verifyPrevious: async () => {
+          if (!windowsCompatibility) return treeDigest(target.packageRoot) === previousInstalledDigest;
+          const previousStage = path.join(workspace, "previous-stage");
+          fs.mkdirSync(previousStage);
           const stagedRollback = npm(["install", "--prefix", previousStage, "--ignore-scripts", before.archive], { cwd: SOURCE_ROOT });
           const previousPackage = path.join(previousStage, "node_modules", PACKAGE_NAME);
-          return stagedRollback.status === 0
-            && treeDigest(target.packageRoot) === treeDigest(previousPackage);
+          return stagedRollback.status === 0 && treeDigest(target.packageRoot) === treeDigest(previousPackage);
         }
       });
     }
 
+    report("installed package verified");
     if (!finalTarget || !finalIdentity || finalIdentity.source_commit !== commit || finalIdentity.source_state !== "clean") fail("Final installed package readback does not match the requested exact build.");
     return {
       source_commit: commit,
