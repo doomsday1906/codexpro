@@ -162,10 +162,12 @@ const MAX_BRANCH_BYTES = 256;
 const MAX_HEAD_BYTES = 64;
 const MAX_REMOTE_OBSERVATION_BYTES = 16 * 1024;
 const MAX_CONFIG_SOURCE_BYTES = 128 * 1024;
-// The active-origin census can repeat the same origin once per configured
-// key. A 149-KiB mission-worktree census exceeds the ordinary 120-KiB Git
-// output limit, so this one internal query gets a bounded 256-KiB allowance.
-const MAX_CONFIG_INVENTORY_BYTES = 256 * 1024;
+// The active-origin census repeats an origin once per configured key. The
+// observed ordinary mission-worktree census is 268,122 bytes (2,521
+// origin/key pairs), so this internal query allows twice that amount while
+// keeping capture and parsing memory bounded. Other Git output limits remain
+// unchanged.
+const MAX_CONFIG_INVENTORY_BYTES = 512 * 1024;
 const MAX_CONFIG_SOURCE_COUNT = 512;
 const MAX_CONFIG_SOURCE_PATH_BYTES = 8 * 1024;
 const MAX_CONFIG_INCLUDE_QUERY_BYTES = 32 * 1024;

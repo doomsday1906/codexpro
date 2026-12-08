@@ -185,27 +185,45 @@ async function main() {
     const config = configFor(endpoint);
     const globalConfigPath = path.join(isolatedHome, ".gitconfig");
 
-    // Reproduce a repeated active-origin census larger than both the ordinary
-    // Git output limit (120 KiB) and the per-file config-source limit (128 KiB).
-    // `--name-only` keeps this measurement and fixture free of config values.
-    const largeConfig = `[inventory]\n${Array.from({ length: 1_600 }, (_, index) => `\tkey-${index} = value`).join("\n")}\n`;
+    // Reproduce a repeated active-origin census larger than the ordinary Git
+    // output limit and verify recursive include discovery. `--name-only` keeps
+    // the inventory free of values.
+    const nestedInclude = path.join(isolatedHome, "nested-include.gitconfig");
+    const leafInclude = path.join(isolatedHome, "leaf-include.gitconfig");
+    await fs.writeFile(nestedInclude, `[include]\n\tpath = ${leafInclude}\n[include-test]\n\tkey = nested\n`);
+    await fs.writeFile(leafInclude, `[include-test]\n\tleaf = present\n`);
+    const largeConfig = `[include]\n\tpath = ${nestedInclude}\n[inventory]\n${Array.from({ length: 1_600 }, (_, index) => `\tkey-${index} = value`).join("\n")}\n`;
     await fs.writeFile(globalConfigPath, largeConfig);
     const largeInventoryBytes = configInventoryByteCount(workRoot);
     assert.ok(largeInventoryBytes > 131_072, `large config inventory was only ${largeInventoryBytes} bytes`);
     assert.ok(largeInventoryBytes <= 256 * 1024, `large config inventory unexpectedly exceeded the 256-KiB bound (${largeInventoryBytes} bytes)`);
     const largeConfigSuccess = await preflightGitPush(config, workspace, request);
-    assert.equal(largeConfigSuccess.expected_local_head, localHead, "preflight rejected a bounded config inventory above the former limits");
-    console.log(`PASS bounded large config inventory: ${largeInventoryBytes} bytes accepted above 128 KiB`);
+    assert.equal(largeConfigSuccess.expected_local_head, localHead, "preflight rejected a bounded config inventory above the ordinary Git limit");
+    assert.equal(largeConfigSuccess.config_sources.includes(nestedInclude), true, "preflight omitted the nested include source");
+    assert.equal(largeConfigSuccess.config_sources.includes(leafInclude), true, "preflight omitted the nested leaf include source");
+    console.log(`PASS nested include inventory: ${largeInventoryBytes} bytes accepted and both include sources discovered`);
+
+    // Duplicate branch keys repeat one origin in the Git output. This models
+    // the observed branch-heavy config and crosses the old 256-KiB cap.
+    const duplicateBranchConfig = `[branch "inventory-heavy"]\n${Array.from({ length: 4_000 }, () => `\tremote = origin`).join("\n")}\n`;
+    await fs.appendFile(path.join(workRoot, ".git", "config"), `\n${duplicateBranchConfig}`);
+    const duplicateBranchInventoryBytes = configInventoryByteCount(workRoot);
+    assert.ok(duplicateBranchInventoryBytes > 256 * 1024, `duplicate branch inventory was only ${duplicateBranchInventoryBytes} bytes`);
+    assert.ok(duplicateBranchInventoryBytes <= 512 * 1024, `duplicate branch inventory exceeded the 512-KiB bound (${duplicateBranchInventoryBytes} bytes)`);
+    const duplicateBranchSuccess = await preflightGitPush(config, workspace, request);
+    assert.equal(duplicateBranchSuccess.expected_local_head, localHead, "preflight rejected duplicate-origin branch config within the new bound");
+    assert.equal(duplicateBranchSuccess.config_sources.includes(path.join(workRoot, ".git", "config")), true, "preflight omitted the duplicate branch config source");
+    console.log(`PASS duplicate origin-heavy branch config: ${duplicateBranchInventoryBytes} bytes accepted under the 512-KiB bound`);
+    runGit(workRoot, ["config", "--local", "--remove-section", "branch.inventory-heavy"]);
 
     // The larger bound is still fail-closed. This response must be rejected
-    // without changing either repository. Malformed Git config must still
-    // fail closed during repository inspection before any push is authorized.
-    const oversizedConfig = `[inventory]\n${Array.from({ length: 3_200 }, (_, index) => `\tkey-${index} = value`).join("\n")}\n`;
+    // without changing either repository. Malformed config still fails closed.
+    const oversizedConfig = `[inventory]\n${Array.from({ length: 7_000 }, (_, index) => `\tkey-${index} = ${SECRET}`).join("\n")}\n`;
     await fs.writeFile(globalConfigPath, oversizedConfig);
     const oversizedInventoryBytes = configInventoryByteCount(workRoot);
-    assert.ok(oversizedInventoryBytes > 256 * 1024, `oversized config inventory was only ${oversizedInventoryBytes} bytes`);
-    await expectFailure("oversized config inventory", request, "config-source-discovery");
-    console.log(`PASS oversized config inventory: ${oversizedInventoryBytes} bytes refused`);
+    assert.ok(oversizedInventoryBytes > 512 * 1024, `oversized config inventory was only ${oversizedInventoryBytes} bytes`);
+    await expectFailure("oversized secret-valued config inventory", request, "config-source-discovery");
+    console.log(`PASS oversized config inventory: ${oversizedInventoryBytes} bytes refused without values in diagnostics`);
 
     await fs.rm(globalConfigPath);
     const beforeMalformedConfig = await snapshot(workRoot, remoteRoot);
