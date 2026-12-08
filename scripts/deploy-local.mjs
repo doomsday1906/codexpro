@@ -86,6 +86,71 @@ export function discoverOrdinaryTarget({ pathValue = process.env.PATH ?? "", glo
   return { ...target, commands: targets.map((entry) => entry.pathEntry) };
 }
 
+
+function discoverMissingPathTarget({ globalModulesRoot, prefix, sourceRoot = SOURCE_ROOT }) {
+  const root = path.resolve(globalModulesRoot);
+  const packagePath = path.join(root, PACKAGE_NAME);
+  let packageStat;
+  try { packageStat = fs.lstatSync(packagePath); }
+  catch { fail("Missing npm global package at the verified root: " + packagePath); }
+  if (!packageStat.isDirectory() || packageStat.isSymbolicLink()) fail("The npm global package path is not a real package directory: " + packagePath);
+  const packageRoot = fs.realpathSync(packagePath);
+  if (path.dirname(packageRoot) !== root || packageRoot === realpath(sourceRoot)) {
+    fail("The npm global package path is coupled to the source checkout or escapes npm's verified global root.");
+  }
+  let manifest;
+  try { manifest = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")); }
+  catch { fail("Missing or invalid installed package manifest: " + packagePath); }
+  if (manifest.name !== PACKAGE_NAME || typeof manifest.version !== "string") fail("The npm global package metadata does not identify codexpro.");
+  const binPath = typeof manifest.bin === "string" ? manifest.bin : manifest.bin?.codexpro;
+  if (typeof binPath !== "string" || !binPath) fail("The installed package metadata has no codexpro executable entry.");
+  const executable = path.resolve(packageRoot, binPath);
+  if (executable === packageRoot || !executable.startsWith(packageRoot + path.sep)) fail("The installed codexpro executable escapes its package root.");
+  const isContained = (candidate) => {
+    const relative = path.relative(packageRoot, candidate);
+    return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
+  };
+  const parent = path.dirname(executable);
+  try {
+    const resolvedParent = fs.realpathSync(parent);
+    if (!isContained(resolvedParent)) fail("The installed codexpro executable parent resolves outside its package root.");
+  } catch (error) {
+    if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+  }
+  let executablePresent = false;
+  try {
+    const executableStat = fs.lstatSync(executable);
+    if (executableStat.isSymbolicLink()) {
+      const linkTarget = path.resolve(parent, fs.readlinkSync(executable));
+      if (!isContained(linkTarget)) fail("The installed codexpro executable link escapes its package root.");
+      try {
+        const resolvedLink = fs.realpathSync(executable);
+        if (!isContained(resolvedLink)) fail("The installed codexpro executable link resolves outside its package root.");
+        executablePresent = fs.statSync(resolvedLink).isFile();
+      } catch (error) {
+        if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+      }
+    } else {
+      if (!executableStat.isFile()) fail("The installed codexpro executable entry is not a file.");
+      const resolvedExecutable = fs.realpathSync(executable);
+      if (!isContained(resolvedExecutable)) fail("The installed codexpro executable resolves outside its package root.");
+      executablePresent = true;
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+  }
+  const expectedEntry = process.platform === "win32" ? path.join(prefix, "codexpro.cmd") : path.join(prefix, "bin", "codexpro");
+  return { packageRoot, executable, executablePresent, version: manifest.version, pathEntry: expectedEntry, commands: [] };
+}
+
+export function discoverDeploymentTarget({ globalModulesRoot, prefix, pathValue = process.env.PATH ?? "", recoverMissingPath = false, sourceRoot = SOURCE_ROOT } = {}) {
+  const commands = pathExecutables(pathValue);
+  if (commands.length === 0 && recoverMissingPath) {
+    return { target: discoverMissingPathTarget({ globalModulesRoot, prefix, sourceRoot }), recoveryUsed: true };
+  }
+  return { target: discoverOrdinaryTarget({ pathValue, globalModulesRoot }), recoveryUsed: false };
+}
+
 function git(args) {
   const result = run("git", args, { cwd: SOURCE_ROOT });
   if (result.status !== 0) fail(`git ${args.join(" ")} failed: ${(result.stderr || result.stdout).trim()}`);
@@ -234,7 +299,7 @@ function install(archive, prefix) {
   return npm(["install", "--global", "--prefix", prefix, "--ignore-scripts", archive], { cwd: SOURCE_ROOT });
 }
 
-export async function deployExactCommit(commit) {
+export async function deployExactCommit(commit, { recoverMissingPath = false } = {}) {
   report("checking exact source");
   const head = git(["rev-parse", "--verify", "HEAD"]);
   const dirty = git(["status", "--porcelain", "--untracked-files=normal"]);
@@ -242,10 +307,11 @@ export async function deployExactCommit(commit) {
 
   const globalRootText = checkedNpm(["root", "-g"]);
   const globalModulesRoot = realpath(globalRootText);
-  const target = discoverOrdinaryTarget({ globalModulesRoot });
   const prefix = checkedNpm(["prefix", "-g"]);
   const npmRootFromPrefix = realpath(checkedNpm(["root", "-g", "--prefix", prefix]));
   if (npmRootFromPrefix !== globalModulesRoot) fail(`npm global prefix discovery was inconsistent (${globalModulesRoot} vs ${npmRootFromPrefix}).`);
+  const { target, recoveryUsed } = discoverDeploymentTarget({ globalModulesRoot, prefix, recoverMissingPath });
+  if (recoveryUsed) report("using explicit recovery for missing PATH executable", target.packageRoot);
 
   const packageJson = JSON.parse(fs.readFileSync(path.join(SOURCE_ROOT, "package.json"), "utf8"));
   report("building candidate");
@@ -286,6 +352,24 @@ export async function deployExactCommit(commit) {
     const before = pack(target.packageRoot, oldArchiveDir);
     report("previous package saved", `${before.metadata.size} packed bytes; ${before.metadata.unpackedSize ?? "unknown"} unpacked bytes`);
     const previousInstalledDigest = treeDigest(target.packageRoot);
+    let previousStageDigest = null;
+    let previousStageRoot = null;
+    if (recoveryUsed) {
+      if (windowsCompatibility) {
+        const previousStage = path.join(workspace, "previous-stage");
+        const stagedPrevious = npm(["install", "--prefix", previousStage, "--ignore-scripts", before.archive], { cwd: SOURCE_ROOT });
+        previousStageRoot = path.join(previousStage, "node_modules", PACKAGE_NAME);
+        if (stagedPrevious.status !== 0 || treeDigest(previousStageRoot) !== previousInstalledDigest) {
+          fail("The existing package does not match a verifiable npm rollback archive; refusing missing-PATH recovery.");
+        }
+        previousStageDigest = treeDigest(previousStageRoot);
+      } else {
+        const previousDetails = await packageArchiveDetails(before.archive);
+        if (previousDetails.contentDigest !== previousInstalledDigest) {
+          fail("The existing package does not match its npm rollback archive; refusing missing-PATH recovery.");
+        }
+      }
+    }
     report("starting installed package mutation");
     const update = install(candidate.archive, prefix);
     let updateFailure = interruptedBy
@@ -311,11 +395,14 @@ export async function deployExactCommit(commit) {
     if (updateFailure) {
       report("restoring previous package", updateFailure);
       await restorePriorPackage({
-        reason: updateFailure,
+        reason: recoveryUsed && !target.executablePresent
+          ? updateFailure + " The prior package's declared executable was already missing, so restoring its content does not restore a usable installation."
+          : updateFailure,
         packageRoot: target.packageRoot,
         installPrevious: () => install(before.archive, prefix).status === 0,
         verifyPrevious: async () => {
           if (!windowsCompatibility) return treeDigest(target.packageRoot) === previousInstalledDigest;
+          if (previousStageDigest !== null) return treeDigest(target.packageRoot) === previousStageDigest;
           const previousStage = path.join(workspace, "previous-stage");
           fs.mkdirSync(previousStage);
           const stagedRollback = npm(["install", "--prefix", previousStage, "--ignore-scripts", before.archive], { cwd: SOURCE_ROOT });
@@ -336,6 +423,7 @@ export async function deployExactCommit(commit) {
       installed_version: finalIdentity.package_version,
       installed_build_identity: finalIdentity,
       package_content_matches_candidate: true,
+      missing_path_recovery_used: recoveryUsed,
       candidate_archive_sha256: candidate.archiveSha256,
       previous_archive_sha256: before.archiveSha256,
       restart_required: true,
@@ -350,7 +438,13 @@ export async function deployExactCommit(commit) {
 const isDirect = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isDirect) {
   try {
-    const result = await deployExactCommit(process.argv[2]);
+    const args = process.argv.slice(2);
+    const commit = args[0];
+    const options = args.slice(1);
+    if (options.length > 1 || options.some((option) => option !== "--recover-missing-path")) {
+      fail("Usage: deploy-local.mjs <full-commit-sha> [--recover-missing-path]");
+    }
+    const result = await deployExactCommit(commit, { recoverMissingPath: options.includes("--recover-missing-path") });
     console.log("DEPLOYED / READY FOR RESTART");
     console.log(JSON.stringify(result, null, 2));
     console.log("The installed package is prepared. Restart CodexPro manually with your normal `codexpro start` command.");

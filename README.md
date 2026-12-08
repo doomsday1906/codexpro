@@ -192,6 +192,21 @@ deploy it with the full commit SHA:
 npm run deploy:local -- <full-40-character-commit-sha>
 ```
 
+If the installed package remains under npm's verified global root but its
+ordinary `codexpro` PATH executable is missing, the explicit recovery form is:
+
+```bash
+npm run deploy:local -- <full-40-character-commit-sha> --recover-missing-path
+```
+
+Recovery is refused if any `codexpro` executable is present but conflicts with
+the verified global installation. It validates the existing global package and
+its declared executable path, then uses the same exact build, package, rollback,
+and final PATH readback checks. The receipt records
+`missing_path_recovery_used`. If the prior package's declared executable was
+already missing and deployment fails, rollback restores its prior contents but
+does not make that incomplete installation usable.
+
 The command refuses a dirty or mismatched checkout, resolves and verifies the
 ordinary executable's package root and npm global target, builds and installs the
 exact package, and reads back its embedded commit identity and package contents.

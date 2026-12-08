@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createBuildIdentity } from "./build-identity.mjs";
 import { assertExactCleanSource, buildIdentityMatches, restorePriorPackage } from "./deploy-transaction.mjs";
-import { deployExactCommit, discoverOrdinaryTarget, installedPackageMatchesArchive, packageArchiveDetails, pathExecutables } from "./deploy-local.mjs";
+import { deployExactCommit, discoverDeploymentTarget, discoverOrdinaryTarget, installedPackageMatchesArchive, packageArchiveDetails, pathExecutables } from "./deploy-local.mjs";
 import { pathToFileURL } from "node:url";
 
 function git(cwd, args) {
@@ -52,6 +52,63 @@ try {
   assert.throws(
     () => discoverOrdinaryTarget({ pathValue: binDir, globalModulesRoot: path.join(temp, "wrong", "node_modules") }),
     /npm's global package root/u
+  );
+  const recoveryGlobalModules = path.join(temp, "recovery", "lib", "node_modules");
+  const recoveryPrefix = path.join(temp, "recovery");
+  const recoveryRoot = path.join(recoveryGlobalModules, "codexpro");
+  const recoveryBin = path.join(recoveryRoot, "scripts", "codexpro.mjs");
+  await fs.mkdir(path.dirname(recoveryBin), { recursive: true });
+  await fs.writeFile(path.join(recoveryRoot, "package.json"), JSON.stringify({ name: "codexpro", version: "0.31.0", bin: { codexpro: "scripts/codexpro.mjs" } }));
+  // The reported blocker can leave the package present while its declared executable file is missing.
+  assert.throws(
+    () => discoverDeploymentTarget({ globalModulesRoot: recoveryGlobalModules, prefix: recoveryPrefix, pathValue: "", recoverMissingPath: false }),
+    /No codexpro executable is present on PATH/u
+  );
+  const recovered = discoverDeploymentTarget({ globalModulesRoot: recoveryGlobalModules, prefix: recoveryPrefix, pathValue: "", recoverMissingPath: true });
+  assert.equal(recovered.recoveryUsed, true);
+  assert.equal(recovered.target.packageRoot, recoveryRoot);
+  assert.equal(recovered.target.executable, recoveryBin);
+  assert.equal(recovered.target.executablePresent, false);
+  await fs.writeFile(recoveryBin, "#!/usr/bin/env node\n");
+  await fs.chmod(recoveryBin, 0o755);
+  const recoveryPathDir = path.join(temp, "recovery-bin");
+  await fs.mkdir(recoveryPathDir);
+  await fs.symlink(recoveryBin, path.join(recoveryPathDir, "codexpro"));
+  const ordinaryAfterRecovery = discoverDeploymentTarget({ globalModulesRoot: recoveryGlobalModules, prefix: recoveryPrefix, pathValue: recoveryPathDir, recoverMissingPath: true });
+  assert.equal(ordinaryAfterRecovery.recoveryUsed, false, "an ordinary executable wins without using recovery");
+  assert.equal(ordinaryAfterRecovery.target.packageRoot, recoveryRoot);
+  assert.throws(
+    () => discoverDeploymentTarget({ globalModulesRoot: recoveryGlobalModules, prefix: recoveryPrefix, pathValue: [recoveryPathDir, otherBin].join(path.delimiter), recoverMissingPath: true }),
+    /conflicting codexpro installations/u,
+    "recovery must not override conflicting PATH installations"
+  );
+  await fs.rm(path.join(recoveryRoot, "package.json"));
+  assert.throws(
+    () => discoverDeploymentTarget({ globalModulesRoot: recoveryGlobalModules, prefix: recoveryPrefix, pathValue: "", recoverMissingPath: true }),
+    /Missing or invalid installed package manifest/u
+  );
+  await fs.writeFile(path.join(recoveryRoot, "package.json"), "{ malformed\\n");
+  assert.throws(
+    () => discoverDeploymentTarget({ globalModulesRoot: recoveryGlobalModules, prefix: recoveryPrefix, pathValue: "", recoverMissingPath: true }),
+    /Missing or invalid installed package manifest/u
+  );
+  await fs.writeFile(path.join(recoveryRoot, "package.json"), JSON.stringify({ name: "not-codexpro", version: "0.31.0", bin: { codexpro: "scripts/codexpro.mjs" } }));
+  assert.throws(
+    () => discoverDeploymentTarget({ globalModulesRoot: recoveryGlobalModules, prefix: recoveryPrefix, pathValue: "", recoverMissingPath: true }),
+    /does not identify codexpro/u
+  );
+  await fs.writeFile(path.join(recoveryRoot, "package.json"), JSON.stringify({ name: "codexpro", version: "0.31.0", bin: { codexpro: "../../../../outside.mjs" } }));
+  assert.throws(
+    () => discoverDeploymentTarget({ globalModulesRoot: recoveryGlobalModules, prefix: recoveryPrefix, pathValue: "", recoverMissingPath: true }),
+    /escapes its package root/u
+  );
+  const sourceFixture = path.join(temp, "source-checkout");
+  await fs.mkdir(sourceFixture);
+  await fs.rm(recoveryRoot, { recursive: true, force: true });
+  await fs.symlink(sourceFixture, recoveryRoot);
+  assert.throws(
+    () => discoverDeploymentTarget({ globalModulesRoot: recoveryGlobalModules, prefix: recoveryPrefix, pathValue: "", recoverMissingPath: true, sourceRoot: sourceFixture }),
+    /not a real package directory/u
   );
   await assert.rejects(() => deployExactCommit("0".repeat(40)), /Source HEAD is .* refusing to deploy/u);
   assert.throws(() => assertExactCleanSource({ requestedCommit: "1".repeat(40), headCommit: "1".repeat(40), dirtyStatus: " M src/server.ts" }), /checkout is dirty/u);
@@ -189,7 +246,7 @@ try {
   assert.equal(await installedPackageMatchesArchive(installedFixtureRoot, previousArchive), true, "rollback must restore exact previous package contents");
 
   }
-  console.log("PASS: local deployment resolves the ordinary PATH package and refuses conflicting/global-root ambiguity; POSIX npm archive install, bundled-bin parity, tamper detection and rollback preserve exact package contents.");
+  console.log("PASS: local deployment resolves ordinary PATH identity, recovers only an explicitly missing command from a verified global package, rejects conflicting/invalid recovery targets, and preserves exact archive contents through install and rollback.");
 } finally {
   await fs.rm(temp, { recursive: true, force: true });
 }
