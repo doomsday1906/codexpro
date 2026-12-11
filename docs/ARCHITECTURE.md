@@ -26,6 +26,10 @@ One real action walks down only: a ChatGPT tool call arrives over the tunnel at 
 3. **Small pieces.** At most 600 lines per product file and 80 per function; tests at most 1,000 lines per file, no function limit. Code over a limit may stay or shrink, never grow; new code gets the normal limit.
 4. **A new part, a new file's part, or a new allowed use changes this page and `STRUCTURE.txt` together.** The reviewer sees that change as STRUCTURE CHANGED.
 
+## What is left out
+
+No hosted or multi-user mode, and no database: saved state is files under `~/.codexpro`. No transport beyond stdio/HTTP (and the tunnel that exposes HTTP), and no seventh part — a new job joins the part that owns the data it touches, and a new agent engine enters through Delegation's engine list, not a new part.
+
 ## Today (2026-12-11, integration 81d52c6)
 
 Measured with `aw structure check` against the empty tree, so every line below is already over its limit or already upward; each may stay or shrink, and the guard refuses growth.
