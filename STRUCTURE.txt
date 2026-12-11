@@ -1,0 +1,101 @@
+# RepoConnect (CodexPro) structure guard configuration.
+# One shared tool (workspace/structure_guard.py in AgentWorkspace, `aw structure check`)
+# reads this file. Changing a limit here is printed as STRUCTURE CHANGED for the
+# reviewer at Ready and at `aw publish`.
+# Written product code: at most 600 lines per file, 80 per function.
+# Tests: at most 1000 lines per file, no function limit.
+# A file or function already over its limit on integration may only shrink.
+file product 600
+function product 80
+file test 1000
+function test none
+test **/tests/**
+test **/test/**
+test **/*.test.*
+test **/*.spec.*
+test **/conftest.py
+test scripts/smoke.mjs
+test scripts/*-smoke.mjs
+test scripts/*-proof.mjs
+test scripts/*-falsifier.mjs
+test scripts/*-canary.mjs
+test scripts/*-regression.mjs
+test scripts/*-probe.mjs
+test scripts/*fixture*.mjs
+test scripts/verification-*.mjs
+test scripts/verification-*.py
+test scripts/stress.mjs
+test scripts/http-response-completion-matrix.mjs
+test scripts/hestia-memory-witness.mjs
+test scripts/launcher-supervision-stubborn-child.mjs
+exclude **/node_modules/**
+exclude **/dist/**
+exclude **/*.min.js
+code .ts .tsx .js .jsx .mjs .cjs .mts .cts .py .pyi
+# Parts, in the order of docs/ARCHITECTURE.md: a part may use the parts below
+# it, never one above it. `in` puts files in a part, `out` takes matching
+# files back out. Renaming or reordering a part here without the page (or the
+# other way round) is refused and printed as STRUCTURE CHANGED. A new product
+# file belongs to exactly one part: add its pattern here with the change.
+page docs/ARCHITECTURE.md
+part Doors
+in src/http.ts
+in src/server.ts
+in src/stdio.ts
+in scripts/codexpro.mjs
+in scripts/cloudflared-release.mjs
+in scripts/deploy-local.mjs
+in scripts/deploy-transaction.mjs
+in scripts/launcher-process-tree.mjs
+in scripts/pro-apply.mjs
+in scripts/pro-bundle.mjs
+in scripts/release-guard.mjs
+in scripts/release-pack.mjs
+in scripts/release-publish.mjs
+in scripts/release-reproducibility.mjs
+in docs/script.js
+part Delegation
+in src/codexSessions.ts
+in src/delegation*.ts
+in src/disposableCloseout.ts
+in src/sessionHelpers.ts
+part Running
+in src/bashOps.ts
+in src/pty*.ts
+in src/verificationOps.ts
+part Git
+in src/git*.ts
+out src/gitPromotePolicy.ts
+out src/gitPushPolicy.ts
+in src/historicalPath.ts
+part Files
+in src/analysis/**
+out src/analysis/types.ts
+in src/artifactOps.ts
+in src/capabilitiesOps.ts
+in src/fsOps.ts
+in src/imageOps.ts
+in src/importOps.ts
+in src/proContext.ts
+in src/searchOps.ts
+in src/sourceProjection.ts
+in src/workspaceOps.ts
+part Base
+in src/analysis/types.ts
+in src/buildIdentity.ts
+in src/config.ts
+in src/diagnosticContext.ts
+in src/gitPromotePolicy.ts
+in src/gitPushPolicy.ts
+in src/guard.ts
+in src/profileStore.ts
+in src/redact.ts
+in src/responseCompletion.ts
+in src/toolCardWidget.ts
+in src/toolLog.ts
+in scripts/build-identity.mjs
+in scripts/build.mjs
+in scripts/diff-file-blocks.mjs
+in scripts/git-promote-policy.mjs
+in scripts/git-push-policy.mjs
+in scripts/redaction-policy.mjs
